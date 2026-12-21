@@ -35,7 +35,7 @@ All multi-byte fields are little-endian.
 | Bit | Name | Meaning |
 |---|---|---|
 | 0 | `LOGGING` | Device is recording. `payload_len` is 0 and no sensors were read. The host must stop live view. |
-| 1 | `SENSOR_INIT_FAILED` | A sensor fault: logging is refused. 0.14+: right now (an unknown I2C device, an IMU that won't set up, I2C pull-ups with nothing answering (an IMU with a broken wire), an IMU wired for the other port, an IMU that stopped answering or an IMU on an analog-only port, or the internal IMU failed at boot); it clears when the port is fixed. 0.12–0.13: a sensor failed at boot. Some IMU fields may be stale or zero. |
+| 1 | `SENSOR_INIT_FAILED` | A sensor fault: logging is refused. 0.14+: right now (an unknown I2C device, an IMU that won't set up, I2C pull-ups with nothing answering (an IMU with a broken wire), an IMU wired for the other port, an IMU that stopped answering or an IMU on an analog-only port, or the internal IMU failed at boot, or anything that changed since power-up: see `changed_mask`); it holds until the logger is powered off. 0.12–0.13: a sensor failed at boot. Some IMU fields may be stale or zero. |
 | 2 | `PORT_WARNING` | 0.14+. A port IMU is running without its magnetometer (recorded 6-DoF). |
 | 3 | `IMU_FAILING` | 0.14+, with `LOGGING`. A port IMU stopped answering during this recording (its FIFO blocks carry `READ_FAILED`). |
 | 4–7 | reserved | Must be 0 |
@@ -60,13 +60,16 @@ The SNAPSHOT_IMU payload with what is on ports C and E between the record and th
 | 2 | `record_len` | `record` | one raw record, the 18-channel layout (`analog_18`) |
 | 2+R | 4 | `analog_mask` | `uint32`, bit *n* set: the *n*-th analog field of the record (after `microtime`, in `analog_18` order `d0`…`d2`, `e0`…`e2`, `f0`…`f2`, `c0`…`c2`, `a0`…`a2`, `b0`…`b2`) is a real analog channel. So bit 0 is `d0` and bits 9–11 are `c0`–`c2`. The fields of a port with an I2C device are 0. As in the stream format's `FILE_HEADER` |
 | 6+R | 4 | `pullup_mask` | `uint32`, bit *n* set: the *n*-th analog field (same bit order as `analog_mask`) has the logger's 22 kΩ pull-up on (it floated: a switch, or nothing plugged in). As in `FILE_HEADER` |
-| 10+R | 3 | `port_c` | `state`, `device_type`, `i2c_addr`, as in the stream format's `FILE_HEADER`: 0 analog, 1 IMU, 2 IMU without its magnetometer, 3 fault (device_type and i2c_addr 0: I2C pull-ups but nothing answering, an IMU with a broken wire), 4 IMU wired for the other port, 5 an IMU found earlier that no longer answers (4 and 5 are faults too) |
-| 13+R | 3 | `port_e` | the same for port E |
-| 16+R | 1 | `imu_on_analog` | bit *n* set: an I2C IMU is plugged into analog-only port `'A'` + *n* (A, B, D or F; the C and E bits are 0). A fault: `SENSOR_INIT_FAILED` is set |
-| 17+R | 1 | `n_imu` | readings that follow (one per running FIFO IMU, at most 3) |
-| 18+R | 52 × `n_imu` | readings | as in SNAPSHOT_IMU, below |
+| 10+R | 4 | `changed_mask` | `uint32`, what differs from what the logger found at power-up. Bits 0–17: channel `a`*n* (same bit order as `analog_mask`): a channel without the pull-up that now floats (e.g. a reed switch that was closed at power-up), or one with it that is now driven. Bit 24 + *n*: port `'A'` + *n*: for C and E their state, device or address (an IMU that stopped answering, a fault that cleared, a magnetometer that came back); for A, B, D and F an IMU found or gone. Any bit set is a fault (`SENSOR_INIT_FAILED`), latched until the logger is powered off |
+| 14+R | 3 | `port_c` | `state`, `device_type`, `i2c_addr`, as in the stream format's `FILE_HEADER`: 0 analog, 1 IMU, 2 IMU without its magnetometer, 3 fault (device_type and i2c_addr 0: I2C pull-ups but nothing answering, an IMU with a broken wire), 4 IMU wired for the other port, 5 an IMU found earlier that no longer answers (4 and 5 are faults too) |
+| 17+R | 3 | `port_e` | the same for port E |
+| 20+R | 1 | `imu_on_analog` | bit *n* set: an I2C IMU is plugged into analog-only port `'A'` + *n* (A, B, D or F; the C and E bits are 0). A fault: `SENSOR_INIT_FAILED` is set |
+| 21+R | 1 | `n_imu` | readings that follow (one per running FIFO IMU, at most 3) |
+| 22+R | 52 × `n_imu` | readings | as in SNAPSHOT_IMU, below |
 
-A port can change between snapshots (the logger re-checks ports with an I2C device every 2 s while idle), so read `analog_mask`, `pullup_mask` and the port fields from every frame. A port that was analog at boot isn't probed again: sensors are only changed with the logger off. An IMU on an analog-only port is only looked for at boot.
+The logger's sensor setup is locked at power-up: the port states and the pull-ups it finds then stay until power-off. It keeps checking (every 2 s while idle and before each recording) and reports any difference in `changed_mask`, but never changes the setup. The fix is to power the logger off, put the sensor in its proper state (e.g. turn the wheel so no magnet is at the reed switch), and power it on. The port fields show the current state.
+
+A port can change between snapshots (the logger re-checks ports with an I2C device every 2 s while idle), so read `analog_mask`, `pullup_mask`, `changed_mask` and the port fields from every frame. A port that was analog at boot isn't probed again: sensors are only changed with the logger off. An IMU on an analog-only port is only looked for at boot.
 
 ## SNAPSHOT_IMU payload (firmware 0.13)
 
