@@ -15,7 +15,7 @@ replies on the data port with one snapshot frame::
                           n_imu × 52-byte IMU readings (see LIVE_IMU)
                           SNAPSHOT_PORTS: uint16 record_len, raw datrec,
                           uint32 analog_mask, uint32 pullup_mask,
-                          2 × 3-byte port info (C, E),
+                          uint32 changed_mask, 2 × 3-byte port info (C, E),
                           uint8 imu_on_analog, uint8 n_imu,
                           n_imu × 52-byte IMU readings
     [6+N..]  crc16        uint16 LE, CRC-16/CCITT-FALSE over bytes [2, 6+N)
@@ -57,6 +57,10 @@ FRAME_SNAPSHOT = 0x01
 FRAME_SNAPSHOT_IMU = 0x02
 FRAME_SNAPSHOT_PORTS = 0x03
 SNAPSHOT_FRAMES = (FRAME_SNAPSHOT, FRAME_SNAPSHOT_IMU, FRAME_SNAPSHOT_PORTS)
+
+# changed_mask (SNAPSHOT_PORTS): bits 0-17 channel a<n> (as analog_mask);
+# bit CHANGED_PORT_BIT + n port 'A' + n.
+CHANGED_PORT_BIT = 24
 FLAG_LOGGING = 0x01
 FLAG_SENSOR_INIT_FAILED = 0x02  # 0.14+: a sensor fault now (logging refused); before: at boot
 FLAG_PORT_WARNING = 0x04        # 0.14+: a port IMU is running without its magnetometer
@@ -139,6 +143,8 @@ class Snapshot:
     imu_failing: bool = False    # recording: a port IMU stopped answering
     analog_mask: Optional[int] = None
     pullup_mask: Optional[int] = None  # bit n set: channel a<n> has the logger's 22k pull-up on
+    # What changed since the logger powered up (a fault until power-off). Bits 0-17 channel a<n>; bit CHANGED_PORT_BIT + n port 'A' + n.
+    changed_mask: Optional[int] = None
     ports: Optional[dict[str, PortInfo]] = None  # {"C": ..., "E": ...}; None while recording
     imu_on_analog: Optional[list[str]] = None    # analog-only ports with an IMU plugged in, e.g. ["A"]
 
@@ -290,13 +296,23 @@ def _imu_readings(payload: bytes, start: int, fw_ver: str, values: dict) -> None
                     values[f"{name}{axis}{s}"] = v
 
 
-PORTS_PART = struct.Struct("<II6sB")  # analog_mask, pullup_mask, port C and E info, imu_on_analog
+# analog_mask, pullup_mask, changed_mask, port C and E info, imu_on_analog
+PORTS_PART = struct.Struct("<III6sB")
+
+
+def changed_names(changed_mask: int) -> list[str]:
+    """What a ``changed_mask`` names, e.g. ``["A0", "port C"]``. Channel bit
+    *n* is ``analog_mask`` bit *n* (D0-D2, E0-E2, F0-F2, C0-C2, A0-A2, B0-B2)."""
+    ports = "DEFCAB"
+    names = [f"{ports[n // 3]}{n % 3}" for n in range(18) if changed_mask >> n & 1]
+    names += [f"port {chr(ord('A') + n)}" for n in range(8) if changed_mask >> (CHANGED_PORT_BIT + n) & 1]
+    return names
 
 
 def decode_ports_payload(payload: bytes, fw_ver: str
-                         ) -> tuple[dict[str, int | float], int, int, dict[str, PortInfo], list[str]]:
+                         ) -> tuple[dict[str, int | float], int, int, dict[str, PortInfo], list[str], int]:
     """Decode a SNAPSHOT_PORTS payload (0.14+) into ``({column: value},
-    analog_mask, pullup_mask, ports, imu_on_analog)``. Analog channels not in the mask are
+    analog_mask, pullup_mask, ports, imu_on_analog, changed_mask)``. Analog channels not in the mask are
     NaN, as are the columns of IMUs that aren't there. ``imu_on_analog`` is the
     analog-only ports with an IMU plugged in (e.g. ``["A"]``).
 
@@ -317,12 +333,12 @@ def decode_ports_payload(payload: bytes, fw_ver: str
     except ValueError as exc:
         raise ValueError(f"Variant mismatch: {exc}. Check the device's firmware variant.") from exc
     values = _record_values(payload[2:end], dt)
-    mask, pullups, port_bytes, on_analog = PORTS_PART.unpack_from(payload, end)
+    mask, pullups, changed, port_bytes, on_analog = PORTS_PART.unpack_from(payload, end)
     for name in masked_analog_fields(dt, mask):
         values[name] = float("nan")
     _imu_readings(payload, end + PORTS_PART.size, fw_ver, values)
     imu_on_analog = [chr(ord("A") + n) for n in range(8) if on_analog >> n & 1]
-    return values, mask, pullups, ports_from_bytes(port_bytes), imu_on_analog
+    return values, mask, pullups, ports_from_bytes(port_bytes), imu_on_analog, changed
 
 
 def decode_imu_payload(payload: bytes, fw_ver: str) -> dict[str, int | float]:
@@ -382,11 +398,11 @@ def decode_payload(payload: bytes, fw_ver: str) -> dict[str, int | float]:
 def decode_frame(frame: RawFrame, fw_ver: str, host_time: Optional[float] = None) -> Snapshot:
     """Turn a SNAPSHOT ``RawFrame`` into a ``Snapshot``."""
     logging = bool(frame.flags & FLAG_LOGGING)
-    mask = pullups = ports = on_analog = None
+    mask = pullups = ports = on_analog = changed = None
     if logging:
         values = None
     elif frame.frame_type == FRAME_SNAPSHOT_PORTS:
-        values, mask, pullups, ports, on_analog = decode_ports_payload(frame.payload, fw_ver)
+        values, mask, pullups, ports, on_analog, changed = decode_ports_payload(frame.payload, fw_ver)
     elif frame.frame_type == FRAME_SNAPSHOT_IMU:
         values = decode_imu_payload(frame.payload, fw_ver)
     else:
@@ -400,6 +416,7 @@ def decode_frame(frame: RawFrame, fw_ver: str, host_time: Optional[float] = None
         imu_failing=bool(frame.flags & FLAG_IMU_FAILING),
         analog_mask=mask,
         pullup_mask=pullups,
+        changed_mask=changed,
         ports=ports,
         imu_on_analog=on_analog,
     )
