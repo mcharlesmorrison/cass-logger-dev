@@ -89,9 +89,19 @@ imu.accel_hg                 # LSM6DSV320X high-g accelerometer [mg] (±320 g); 
 imu.mag, imu.timestamp       # [µT], raw IMU timestamp counter
 imu.events                   # FIFO overruns, failed/late reads, timing lost/re-established
 imu.reads                    # each FIFO read's time and entry count
+imu.dropped_samples          # e.g. {"accel": 1} for a single bad FIFO sample
+imu.backward_steps           # e.g. {"gyro": [17]} if row 17 is earlier than row 16
 ```
 
 All times share the records' zero. How good a sample's time is: `t_edge` is True when it's the sample's INT1 (data-ready) edge (LSM6DSV320X); `t_fit` when it comes from a converged fit of the IMU's own sample clock (ICM-20948, ICM-45686, which have no INT pin wired; ~1 s after recording starts). With neither, the time is an estimate; `events` shows where timing was lost.
+
+FIFO sample times are checked separately for each sensor after counter wrap is
+handled. A lone time outside its ordered neighbours by more than both 10 ms
+and their separation is dropped. Ambiguous pairs and small backward steps
+stay in acquisition order. Check `imu.backward_steps` before interpolating:
+the indices refer to the returned frames. Both dictionaries are empty for a
+clean stream or a pre-0.13 file. For the original FIFO words use
+`stream_format.read_stream(path).fifo`.
 
 ### Device Configuration
 

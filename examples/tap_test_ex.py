@@ -50,7 +50,6 @@ from matplotlib import pyplot as plt
 
 from cass_logger_dev import stream_format as sf
 from cass_logger_dev.firmware_structs import FIRMWARE_DTYPES
-from download_and_inspect_ex import bad_stamps  # next to this script
 
 TAP_MG = 500  # a hit: accel jumps by at least this much (mg) from the samples before
 QUIET_S = 0.15  # a new hit needs this long below TAP_MG / 2 first
@@ -86,15 +85,17 @@ def timing_quality(stream: sf.StreamFile, data: sf.StreamData):
         f"{'dt med':>7s} {'p0.1':>6s} {'p99.9':>6s} {'max':>7s}  (ms)  timed"
     )
     for port, imu in data.imu.items():
+        for message in imu.timing_warnings():
+            print(f"       {message}")
         info = nominal.get(port)
         for name, nom in [("accel", info.accel_hz), ("gyro", info.gyro_hz)]:
             frame = getattr(imu, name)
             if len(frame) < 2:
                 continue
             t_us = frame["tmicros"].to_numpy(np.int64)
-            t_us = np.delete(t_us, bad_stamps(t_us))  # listed below
             dt = np.diff(t_us) / 1000
-            rate = (len(t_us) - 1) / (t_us[-1] - t_us[0]) * 1e6
+            span = t_us[-1] - t_us[0]
+            rate = (len(t_us) - 1) / span * 1e6 if span > 0 else 0.0
             timed = (frame["t_edge"] | frame["t_fit"]).mean()
             print(
                 f"  {port:4s} {name:6s} {len(frame):9,d} {rate:9.1f} {rate / nom - 1:+7.1%} "
@@ -102,16 +103,10 @@ def timing_quality(stream: sf.StreamFile, data: sf.StreamData):
                 f"{dt.max():7.2f}        {timed:.1%}"
             )
         a = imu.accel
-        bad = bad_stamps(a["tmicros"].to_numpy(np.int64))
-        for i in bad:
-            print(
-                f"       {port} accel sample {i:,d} stamped {a['t'].iloc[i]:.3f} s, between samples at "
-                f"{a['t'].iloc[i - 1]:.3f} and {a['t'].iloc[i + 1]:.3f} s: a bad time, not a gap"
-            )
-        a = a.drop(a.index[bad])
         dt = np.diff(a["tmicros"].to_numpy(np.int64))
-        period = np.median(dt)
-        for g in np.flatnonzero(dt > 3 * period):
+        period = np.median(dt) if len(dt) else 0
+        gaps = np.flatnonzero(dt > 3 * period) if period > 0 else []
+        for g in gaps:
             lost = round(dt[g] / period) - 1
             print(
                 f"       {port} accel gap at {a['t'].iloc[g]:.3f} s: {dt[g] / 1000:.1f} ms "
@@ -373,6 +368,10 @@ def main(path: Path, save_dir: Path | None):
     data = sf.process_stream(stream)
 
     timing_quality(stream, data)
+    if any("accel" in imu.backward_steps for imu in data.imu.values()):
+        print("Skipping tap analysis: interpolation needs ordered accel times.")
+        size_breakdown(path, stream, data)
+        return
     taps, signals = find_taps(data)
     taps = tap_offsets(taps, signals)
     size_breakdown(path, stream, data)

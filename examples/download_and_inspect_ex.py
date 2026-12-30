@@ -467,22 +467,6 @@ def _rate(frame: pd.DataFrame) -> float:
     return (len(frame) - 1) / span if span > 0 else 0.0
 
 
-def bad_stamps(t_us: np.ndarray) -> np.ndarray:
-    """Indices of samples whose time is out of line with both neighbours.
-
-    A lone sample stamped far ahead (or behind) of the samples around it, which
-    are in order with each other. (Firmware 0.14 before the fix stamped the
-    first sample after a FIFO overrun up to seconds late.) Dropping these
-    keeps one bad time from looking like a long gap.
-    """
-    t = np.asarray(t_us, dtype=np.int64)
-    if len(t) < 3:
-        return np.array([], dtype=int)
-    prev, cur, nxt = t[:-2], t[1:-1], t[2:]
-    out = (nxt >= prev) & ((cur > nxt) | (cur < prev))
-    return np.flatnonzero(out) + 1
-
-
 def check_imu(
     port: str,
     imu: ImuData,
@@ -491,6 +475,8 @@ def check_imu(
     report: Report,
 ):
     section(f"{PORT_NAMES.get(port, port)}: {imu.device}")
+    for message in imu.timing_warnings():
+        report.warn(message)
     nominal = {}
     if info is not None:
         nominal = {
@@ -507,13 +493,7 @@ def check_imu(
         rate = _rate(frame)
         line = f"{name:9s} {len(frame):8,d} samples, {rate:7.1f} Hz"
         t_us = frame["tmicros"].to_numpy(np.int64)
-        bad = bad_stamps(t_us) if name != "mag" else []
-        if len(bad):
-            when = ", ".join(f"{frame['t'].iloc[i]:.3f}" for i in bad[:5])
-            report.warn(
-                f"{port} {name}: {len(bad)} sample(s) with a time out of line with the samples around them (stamped {when} s)"
-            )
-        dt = np.diff(np.delete(t_us, bad))
+        dt = np.diff(t_us)
         median_dt = np.median(dt) if len(dt) else 0
         gaps = (dt > 3 * median_dt).sum() if median_dt > 0 else 0
         if gaps and name != "mag":
@@ -579,6 +559,9 @@ def check_imu(
     # track each other while the low-g one (±16 g) isn't clipping; the high-g
     # one has its own zero-g offset (a few hundred mg, uncalibrated).
     if len(imu.accel_hg) and len(imu.accel):
+        if "accel" in imu.backward_steps or "accel_hg" in imu.backward_steps:
+            report.info("skipping high-g comparison: merge_asof needs ordered sample times")
+            return
         both = pd.merge_asof(
             imu.accel[["t", "x", "y", "z"]],
             imu.accel_hg[["t", "x", "y", "z"]],

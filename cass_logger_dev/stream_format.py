@@ -286,6 +286,23 @@ class ImuData:
     reads: pd.DataFrame       # one row per FIFO block: tmicros, t of its read, entries
     mag_nacks: int            # LSM6DSV320X sensor hub cycles where the QMC6309 didn't answer
     unknown_words: int        # FIFO words with an unexpected tag
+    dropped_samples: dict[str, int] = field(default_factory=dict)  # isolated bad times per sensor
+    backward_steps: dict[str, list[int]] = field(default_factory=dict)  # row indices after filtering
+
+    def timing_warnings(self) -> list[str]:
+        """Describe FIFO timing problems, including steps we couldn't safely remove."""
+        messages = [
+            f"{self.port} {name}: dropped {count} sample(s) with an isolated bad time"
+            for name, count in self.dropped_samples.items()
+        ]
+        for name, rows in self.backward_steps.items():
+            times = getattr(self, name)["t"]
+            i = rows[0]
+            messages.append(
+                f"{self.port} {name}: {len(rows)} backward step(s), first at sample {i} "
+                f"({times.iloc[i - 1]:.6f} to {times.iloc[i]:.6f} s)"
+            )
+        return messages
 
 
 @dataclass
@@ -535,6 +552,21 @@ def _xyz_frame(entries: np.ndarray, scale: float, t0: int) -> pd.DataFrame:
     return pd.DataFrame(cols)
 
 
+def _isolated_bad_times(t: np.ndarray) -> np.ndarray:
+    """Find lone excursions in one sensor's unwrapped µs times.
+
+    Before the FIFO clock fix a single sample could be seconds off. Keep
+    small steps (a few ms) and require the excursion to exceed the span
+    between the neighbours, so a real gap by itself never qualifies.
+    """
+    prev, cur, nxt = t[:-2], t[1:-1], t[2:]
+    margin = np.maximum(nxt - prev, 10_000)
+    bad = np.zeros(len(t), dtype=bool)
+    bad[1:-1] = (nxt >= prev) & ((cur > nxt + margin) | (cur < prev - margin))
+    # If both sides of a reversal qualify, we can't tell which one is wrong.
+    return np.flatnonzero(bad[1:-1] & ~bad[:-2] & ~bad[2:]) + 1
+
+
 def decode_imu(entries: np.ndarray, info: SourceInfo, t0: int,
                blocks: list[tuple[int, int, int, int]]) -> ImuData:
     """Decode one IMU source's raw FIFO entries into physical units.
@@ -562,7 +594,7 @@ def decode_imu(entries: np.ndarray, info: SourceInfo, t0: int,
                           "entries": np.array([b[3] for b in blocks], dtype=np.int64)})
 
     known = {TAG_GYRO, TAG_ACCEL, TAG_TIMESTAMP, TAG_MAG, TAG_MAG_NACK, TAG_ACCEL_HG}
-    return ImuData(
+    imu = ImuData(
         port=info.port,
         device=info.device,
         accel=_xyz_frame(pick(TAG_ACCEL), info.accel_mg_per_lsb, t0),
@@ -575,6 +607,21 @@ def decode_imu(entries: np.ndarray, info: SourceInfo, t0: int,
         mag_nacks=int(np.count_nonzero(sensor == TAG_MAG_NACK)),
         unknown_words=int(np.count_nonzero(~np.isin(sensor, list(known)))),
     )
+    # Check each sensor separately, across FIFO reads. Never alter the raw
+    # counter, block diagnostics or acquisition order.
+    for name in ("accel", "accel_hg", "gyro", "mag"):
+        frame = getattr(imu, name)
+        t = frame["tmicros"].to_numpy()
+        bad = _isolated_bad_times(t)
+        if bad.size:
+            imu.dropped_samples[name] = len(bad)
+            frame = frame.drop(index=bad).reset_index(drop=True)
+            setattr(imu, name, frame)
+            t = frame["tmicros"].to_numpy()
+        backwards = np.flatnonzero(np.diff(t) < 0) + 1
+        if backwards.size:
+            imu.backward_steps[name] = backwards.tolist()
+    return imu
 
 
 def masked_analog_fields(dtype: np.dtype, analog_mask: Optional[int]) -> list[str]:

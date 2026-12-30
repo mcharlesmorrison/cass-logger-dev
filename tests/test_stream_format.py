@@ -229,6 +229,67 @@ def test_events():
     assert ev["tmicros"].tolist() == [1800, 3800]  # each block's read time
 
 
+def test_bad_fifo_time_inside_a_real_gap(tmp_path):
+    # The tap test in #3: one late sample on E, across a FIFO block boundary.
+    path = tmp_path / "LOG.bin"
+    path.write_bytes(
+        file_header(n_sources=2) + source_info() + icm_source_info(2, b"E") + record(0)
+        + fifo([entry(118364000, TAG_ACCEL), entry(118365000, TAG_ACCEL)])
+        + fifo([entry(118364000, TAG_ACCEL, (1, 0, 0))], source=2)
+        + fifo([entry(121188000, TAG_ACCEL, (2, 0, 0)), entry(118369000, TAG_GYRO),
+                entry(118374000, TAG_ACCEL, (3, 0, 0), FIFO_ENTRY_T_FIT)], source=2, flags=1)
+    )
+    data = CassCommands.process_stream_file(path)
+    imu = data.imu["E"]
+    assert imu.accel["tmicros"].tolist() == [118364000, 118374000]
+    assert imu.accel["t"].tolist() == pytest.approx([118.364, 118.374])
+    assert imu.accel["x"].tolist() == pytest.approx([32000 / 32768, 3 * 32000 / 32768])
+    assert imu.accel["t_fit"].tolist() == [False, True]
+    assert imu.accel.index.tolist() == [0, 1]
+    assert imu.dropped_samples == {"accel": 1} and not imu.backward_steps
+    assert "E accel: dropped 1" in imu.timing_warnings()[0]
+    assert imu.gyro["tmicros"].tolist() == [118369000]
+    assert imu.reads["entries"].tolist() == [1, 3] and imu.events["overrun"].tolist() == [True]
+    assert len(data.imu["C"].accel) == 2 and not data.imu["C"].dropped_samples
+
+
+def test_fifo_timing_after_unwrapping_is_per_sensor():
+    t = 2**32 - 1000
+    words = [entry(t + dt, tag) for dt in [0, -500000, 2000, 4000, 1000, 5000]
+             for tag in [TAG_GYRO, TAG_ACCEL_HG, TAG_MAG]]
+    raw = read_stream(stream(fifo(words), record(t)))
+    imu = process_stream(raw).imu["C"]
+    assert len(raw.fifo[1]) == len(words)
+    assert len(imu.timing_warnings()) == 6
+    for name in ["gyro", "accel_hg", "mag"]:
+        assert getattr(imu, name)["tmicros"].tolist() == [0, 2000, 4000, 1000, 5000]
+        assert imu.dropped_samples[name] == 1
+        assert imu.backward_steps[name] == [3]  # index in the returned frame
+
+
+@pytest.mark.parametrize("times,steps", [
+    ([4000, 1000], [1]),                            # no second neighbour
+    ([0, 1000, 1000, 500000, 501000], []),         # duplicate and real dropout
+    ([0, 2000, 1000, 3000], [2]),                  # don't discard both sides of a small step
+    ([0, 11000, 1000], [2]),                       # exactly 10 ms outside
+    ([0, 100000, 50000], [2]),                     # excursion only as long as the gap
+    ([0, 200000, 1000, 201000], [2]),              # either neighbour could be wrong
+    ([100000, 90000, 80000], [1, 2]),              # sustained reversal
+])
+def test_keep_ambiguous_fifo_times_in_acquisition_order(times, steps):
+    imu = process_stream(stream(fifo([entry(t, TAG_ACCEL) for t in times]), record(0))).imu["C"]
+    assert imu.accel["tmicros"].tolist() == times
+    assert not imu.dropped_samples
+    assert imu.backward_steps.get("accel", []) == steps
+
+
+def test_multiple_bad_times_in_one_sensor():
+    times = [0, 11001, 1000, 2000, 3000, 999000, 4000]
+    imu = process_stream(stream(fifo([entry(t, TAG_ACCEL) for t in times]), record(0))).imu["C"]
+    assert imu.accel["tmicros"].tolist() == [0, 1000, 2000, 3000, 4000]
+    assert imu.dropped_samples == {"accel": 2} and not imu.backward_steps
+
+
 def test_truncated_last_block():
     data = stream(tick(40000), tick(42000))
     s = read_stream(data[:-10])
@@ -301,6 +362,7 @@ def test_legacy_file_through_process_stream_file():
     assert (d.imu["S"].accel["x"].values == legacy["gx"].values).all()
     assert (d.imu["C"].mag["z"].values == legacy["Tz_i2c"].values).all()
     assert not d.imu["C"].accel["t_fit"].any() and d.imu["C"].accel_hg.empty
+    assert not d.imu["S"].dropped_samples and not d.imu["S"].backward_steps
 
 
 # ── SOURCE_INFO ────────────────────────────────────────────────────────────
